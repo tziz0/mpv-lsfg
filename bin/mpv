@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# Optional: install this ahead of /usr/bin/mpv so everything that starts mpv gets
+# frame generation. Queries and an empty mpv go straight to the real one.
+set -euo pipefail
+
+case "${1:-}" in
+  ""|--help|-h|--version|--list-*) exec "${MPV_LSFG_REAL_MPV:-/usr/bin/mpv}" "$@" ;;
+esac
+exec "$(dirname -- "$(readlink -f -- "$0")")/mpv-lsfg" "$@"

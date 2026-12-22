@@ -1,0 +1,23 @@
+name: CI
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    steps:
+      - run: pacman -Syu --noconfirm --needed git diffutils python shellcheck gitleaks mpv xorg-server-xvfb xorg-xauth vulkan-swrast procps-ng
+      - uses: actions/checkout@v7
+      - name: ShellCheck
+        run: shellcheck -S warning install.sh bin/* libexec/* tests/shaders.sh
+      - name: Tests
+        run: python -m unittest discover -s tests -v
+      - name: Compile and run the shaders
+        run: tests/shaders.sh
+      - name: Scan for secrets
+        run: gitleaks dir . --redact

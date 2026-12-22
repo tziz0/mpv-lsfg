@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+# lsfg-dll-check [config]: exit 0 if the DLL that the lsfg-vk config names can
+# build lsfg-vk 2's shaders. Otherwise print a reason and exit 1.
+#
+# lsfg-vk 2 only works with lsfg-vk.dll from the "lsfg-vk" beta branch of Lossless
+# Scaling on Steam; Lossless.dll lacks its shaders. A wrong DLL fails while the
+# swapchain is created, which breaks the program instead of falling back, so ask
+# first. The verdict is cached per DLL hash and layer build.
+#
+# MPV_LSFG_PLAIN_ICD: Vulkan driver file of the GPU to test on. On a laptop with
+# two GPUs, name the small one so the check does not wake the big one.
+set -euo pipefail
+
+config="${1:-${LSFGVK_CONFIG:-$HOME/.config/lsfg-vk/conf.toml}}"
+dll="$(awk -F'"' '/^\[\[profile\]\]/ { exit } /^[[:space:]]*dll[[:space:]]*=/ { print $2; exit }' "$config" 2>/dev/null || true)"
+dll="${dll:-$HOME/.local/share/Steam/steamapps/common/Lossless Scaling/lsfg-vk.dll}"
+[[ -r "$dll" ]] || { echo "dll-missing: $dll"; exit 1; }
+
+cache="${XDG_CACHE_HOME:-$HOME/.cache}/lsfg-vk"
+key="$(sha256sum "$dll" | cut -c1-16)-$(stat -c %Y /usr/lib/liblsfg-vk-layer.so 2>/dev/null || echo 0)"
+[[ -e "$cache/dll-$key.ok" ]] && exit 0
+if [[ -e "$cache/dll-$key.bad" ]]; then
+  echo "dll-incompatible: $(cat "$cache/dll-$key.bad")"
+  exit 1
+fi
+if [[ -n "${MPV_LSFG_PLAIN_ICD:-}" ]]; then
+  unset VK_ICD_FILENAMES
+  export VK_DRIVER_FILES="$MPV_LSFG_PLAIN_ICD"
+fi
+gpu="$(DISABLE_LSFGVK=1 vulkaninfo --summary 2>/dev/null \
+  | awk -F' = ' '/deviceName/ { print $2; exit }')" || gpu=""
+[[ -n "$gpu" ]] || { echo "probe-failed: no Vulkan device"; exit 1; }
+
+if out="$(DISABLE_LSFGVK=1 timeout 30 \
+    lsfg-vk-cli benchmark -d "$dll" -g "$gpu" -w 320 -h 180 -m 2 -f 0.5 -p -t 1 2>&1)"; then
+  mkdir -p "$cache"
+  : > "$cache/dll-$key.ok"
+  exit 0
+fi
+
+reason="$(printf '%s\n' "$out" | sed -n 's/^- //p' | tail -n1)"
+reason="${reason:-benchmark failed}"
+# Only a DLL verdict is cached; a Vulkan or timeout failure is retried next launch.
+if [[ "$reason" =~ [Dd][Ll][Ll]|[Ss]hader ]]; then
+  mkdir -p "$cache"
+  printf '%s (%s)\n' "$reason" "$dll" > "$cache/dll-$key.bad"
+fi
+echo "dll-incompatible: $reason ($dll)"
+exit 1

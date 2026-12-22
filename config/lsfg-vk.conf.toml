@@ -1,0 +1,54 @@
+# Profiles mpv-lsfg asks for, for lsfg-vk 2. Merge into ~/.config/lsfg-vk/conf.toml.
+# multiplier x video rate = the refresh rate mpv-lsfg sets:
+#   24 x4 = 96 Hz, 25 x4 = 100, 30 x4 = 120, 50 x2 = 100, 60 x2 = 120
+version = 2
+
+[global]
+allow_fp16 = true
+# From the "lsfg-vk" beta branch of Lossless Scaling on Steam. Not included here.
+dll = "/home/you/.local/share/Steam/steamapps/common/Lossless Scaling/lsfg-vk.dll"
+
+[[profile]]
+name = "lsvkmpv24"
+multiplier = 4
+flow_scale = 0.8
+performance_mode = true
+pacing_mode = "vsync"
+override_present_mode = true
+preserve_swapchain_image_count = false
+
+[[profile]]
+name = "lsvkmpv25"
+multiplier = 4
+flow_scale = 0.8
+performance_mode = true
+pacing_mode = "vsync"
+override_present_mode = true
+preserve_swapchain_image_count = false
+
+[[profile]]
+name = "lsvkmpv30"
+multiplier = 4
+flow_scale = 0.8
+performance_mode = true
+pacing_mode = "vsync"
+override_present_mode = true
+preserve_swapchain_image_count = false
+
+[[profile]]
+name = "lsvkmpv50"
+multiplier = 2
+flow_scale = 0.8
+performance_mode = true
+pacing_mode = "vsync"
+override_present_mode = true
+preserve_swapchain_image_count = false
+
+[[profile]]
+name = "lsvkmpv60"
+multiplier = 2
+flow_scale = 0.8
+performance_mode = true
+pacing_mode = "vsync"
+override_present_mode = true
+preserve_swapchain_image_count = false

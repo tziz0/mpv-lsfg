@@ -1,0 +1,1043 @@
+#!/usr/bin/env bash
+# mpv-lsfg: play a video in mpv with frame generation when it can work, and in
+# plain mpv when it cannot.
+#
+# It finds the video's frame rate first, then picks the lsfg-vk profile and the
+# refresh rate that are exact multiples of it. mpv runs inside a nested gamescope.
+set -euo pipefail
+
+self_dir="$(dirname -- "$(readlink -f -- "$0")")"
+
+# Settings. Each can come from the environment or from this file, which is sourced.
+config_file="${XDG_CONFIG_HOME:-$HOME/.config}/mpv-lsfg/config.env"
+if [[ -r "$config_file" ]]; then
+  set -a  # lsfg-dll-check and the wrapper read some of these too
+  # shellcheck disable=SC1090
+  source "$config_file"
+  set +a
+fi
+real_mpv="${MPV_LSFG_REAL_MPV:-/usr/bin/mpv}"
+real_ytdlp="${MPV_LSFG_REAL_YTDLP:-/usr/bin/yt-dlp}"
+lsfg_config="${MPV_LSFG_CONFIG:-$HOME/.config/lsfg-vk/conf.toml}"
+lsfg_layer="${MPV_LSFG_LAYER:-/usr/share/vulkan/implicit_layer.d/VkLayer_LSFGVK_frame_generation.json}"
+mpv_conf="${MPV_LSFG_MPV_CONF:-${XDG_CONFIG_HOME:-$HOME/.config}/mpv/mpv.conf}"
+width="${MPV_LSFG_WIDTH:-1920}"
+height="${MPV_LSFG_HEIGHT:-1080}"
+gpu="${MPV_LSFG_GPU:-}"                     # vendor:device for gamescope, e.g. 10de:2520
+nvidia_offload="${MPV_LSFG_NVIDIA_OFFLOAD:-0}"
+read -r -a wrapper <<<"${MPV_LSFG_WRAPPER:-}"  # e.g. "gamemoderun"
+plain_icd="${MPV_LSFG_PLAIN_ICD:-}"         # Vulkan driver file for plain playback
+plain_hwdec="${MPV_LSFG_PLAIN_HWDEC:-}"
+plain_shaders="${MPV_LSFG_PLAIN_SHADERS:-keep}"  # keep, off, or the one shader to use
+# In auto mode a failed probe means plain playback. Guessing 30 fps would play
+# 24 fps film with judder. Forced mode has to guess, and uses 30.
+default_fps="${MPV_LSFG_DEFAULT_FPS:-}"
+dry_run="${MPV_LSFG_DRY_RUN:-0}"
+unset MPV_LSFG_YTDL_CACHE_DIR
+ytdl_shim="${MPV_LSFG_YTDL_SHIM:-$self_dir/../libexec/mpv-lsfg-ytdl-shim}"
+ytdl_cache_dir=""
+
+proc_starttime() {
+  local pid="$1" stat
+  local -a fields
+  [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
+  stat="$(<"/proc/$pid/stat")" 2>/dev/null || return 1
+  read -r -a fields <<<"${stat##*)}"
+  [[ -n "${fields[19]:-}" ]] || return 1
+  printf '%s\n' "${fields[19]}"
+}
+
+cleanup_ytdl_cache_dir() {
+  local dir="$1" f
+  [[ -n "$dir" && -d "$dir" && ! -L "$dir" && -O "$dir" ]] || return 0
+  local base="${dir##*/}"
+  [[ "$base" =~ ^mpv-lsfg-ytdl\.[0-9]+\.[A-Za-z0-9]+$ ]] || return 0
+  shopt -s nullglob
+  for f in "$dir"/entry-*.json "$dir"/entry-*.argv "$dir"/used.*.json "$dir"/tmp.* "$dir"/req.* "$dir"/owner; do
+    [[ -e "$f" || -L "$f" ]] && rm -f -- "$f"
+  done
+  rmdir -- "$dir" 2>/dev/null || true
+}
+
+reap_stale_ytdl_caches() {
+  local root="${XDG_RUNTIME_DIR:-/tmp}" dir pid start cur_start
+  [[ -d "$root" ]] || return 0
+  shopt -s nullglob
+  for dir in "$root"/mpv-lsfg-ytdl.*; do
+    [[ -d "$dir" && ! -L "$dir" && -O "$dir" ]] || continue
+    [[ "${dir##*/}" =~ ^mpv-lsfg-ytdl\.[0-9]+\.[A-Za-z0-9]+$ ]] || continue
+    [[ -f "$dir/owner" && ! -L "$dir/owner" && -O "$dir/owner" ]] || continue
+    read -r pid start <"$dir/owner" 2>/dev/null || continue
+    [[ "$pid" =~ ^[1-9][0-9]*$ && -n "$start" ]] || continue
+    cur_start="$(proc_starttime "$pid" 2>/dev/null || true)"
+    if [[ "$cur_start" != "$start" ]]; then
+      cleanup_ytdl_cache_dir "$dir"
+    fi
+  done
+}
+
+ytdl_cache_has_entries() {
+  local dir="${1:-}"
+  [[ -n "$dir" && -d "$dir" && ! -L "$dir" && -O "$dir" ]] || return 1
+  shopt -s nullglob
+  local files=("$dir"/entry-*.json)
+  (( ${#files[@]} > 0 ))
+}
+
+ytdl_shim_ready() {
+  [[ -x "$ytdl_shim" && ! -L "$ytdl_shim" ]]
+}
+
+if [[ "${1:-}" == --help || "${1:-}" == -h ]]; then
+  cat <<'EOF'
+Usage: mpv-lsfg [--lsfg-dry-run] [mpv options] media
+
+Plays media in mpv with lsfg-vk frame generation, or in plain mpv when that
+cannot work: on battery, for audio, for odd frame rates, or without lsfg-vk.
+
+  --lsfg-dry-run   Print what would happen and start nothing
+
+  MPV_LSFG=on      Force frame generation, even on battery
+  MPV_LSFG=off     Always plain
+  MPV_LSFG_LOG=1   Show gamescope's and mpv's output as they run
+
+Settings: ~/.config/mpv-lsfg/config.env
+EOF
+  exit 0
+fi
+
+plain_playback() {
+  local reason="$1"
+  shift
+  local has_hwdec=0 shaders="$plain_shaders" a
+  for a in "$@"; do
+    case "$a" in
+      --) break ;;
+      --hwdec|--hwdec=*|--no-hwdec|-hwdec|-hwdec=*|-no-hwdec) has_hwdec=1; break ;;
+    esac
+  done
+  if [[ "$reason" == device ]] || { [[ "${MPV_LSFG_SHADERS_ON_BATTERY:-0}" != 1 ]] && ! is_ac_online; }; then
+    shaders=off
+  fi
+  if [[ "$dry_run" == 1 ]]; then
+    cleanup_ytdl_cache_dir "$ytdl_cache_dir"
+    printf 'target=%s\nmode=plain\nreason=%s\nshaders=%s\n' "${target:-}" "$reason" "$shaders"
+    exit 0
+  fi
+  use_cached_probe
+  set -- "${ytdl_args[@]}" "$@"
+  case "$shaders" in
+    keep) ;;
+    off) set -- --glsl-shaders= "$@" ;;
+    *) set -- --glsl-shaders= --glsl-shader="$shaders" "$@" ;;
+  esac
+  if [[ -n "$plain_hwdec" ]] && (( ! has_hwdec )); then
+    set -- --hwdec="$plain_hwdec" "$@"
+  fi
+  # On a laptop with two GPUs, naming the small one here keeps the big one asleep.
+  if [[ -n "$plain_icd" && -z "${VK_DRIVER_FILES:-}" && -z "${VK_ICD_FILENAMES:-}" ]]; then
+    export VK_DRIVER_FILES="$plain_icd"
+  fi
+  exec "$real_mpv" "$@"
+}
+
+# mpv would ask yt-dlp the same question the probe just asked. Point it at a shim
+# that replays the saved answer once.
+ytdl_args=()
+use_cached_probe() {
+  ytdl_args=()
+  if (( ! ytdl_cache_skip )) && ytdl_cache_has_entries "$ytdl_cache_dir" && ytdl_shim_ready; then
+    export MPV_LSFG_YTDL_CACHE_DIR="$ytdl_cache_dir" MPV_LSFG_REAL_YTDLP="$real_ytdlp"
+    ytdl_args=(--script-opts-append="ytdl_hook-ytdl_path=${ytdl_shim}:${real_ytdlp}")
+  else
+    cleanup_ytdl_cache_dir "$ytdl_cache_dir"
+  fi
+}
+
+args=()
+# The probe must send yt-dlp exactly what mpv's own ytdl_hook will send, or the
+# saved answer does not match and yt-dlp runs twice. So read the same settings.
+# Only ytdl-format and ytdl-raw-options-append outside profiles are understood.
+ytdl_format=""
+ytdl_raw=()
+read_mpv_conf() {
+  local line value
+  [[ -r "$mpv_conf" ]] || return 0
+  while IFS= read -r line; do
+    [[ "$line" == \[* ]] && break
+    case "$line" in
+      ytdl-format=*)
+        value="${line#*=}"; value="${value#[\"\']}"
+        ytdl_format="${value%[\"\']}"
+        ;;
+      ytdl-raw-options-append=*=*)
+        value="${line#*=}"; value="${value#[\"\']}"; value="${value%[\"\']}"
+        ytdl_raw+=("--${value%%=*}")
+        [[ -n "${value#*=}" ]] && ytdl_raw+=("${value#*=}")
+        ;;
+      ytdl-raw-options=*) ytdl_cache_skip=1 ;;
+    esac
+  done <"$mpv_conf"
+  return 0
+}
+no_video_flag=0
+no_ytdl_flag=0
+ytdl_cache_skip=0
+after_double=0
+read_mpv_conf
+argv=("$@")
+i=0
+while (( i < ${#argv[@]} )); do
+  arg="${argv[$i]}"
+  if (( after_double )); then
+    args+=("$arg")
+    (( i += 1 ))
+    continue
+  fi
+  case "$arg" in
+    --)
+      after_double=1
+      args+=("$arg")
+      ;;
+    --ytdl-format=*|-ytdl-format=*)
+      ytdl_format="${arg#*=}"
+      args+=("$arg")
+      ;;
+    --ytdl-format|-ytdl-format)
+      args+=("$arg")
+      if (( i + 1 < ${#argv[@]} )); then
+        (( i += 1 ))
+        ytdl_format="${argv[$i]}"
+        args+=("$ytdl_format")
+      fi
+      ;;
+    --no-video|--vid=no|--video=no|-vid=no|-video=no)
+      no_video_flag=1
+      args+=("$arg")
+      ;;
+    --vid|--video|-vid|-video)
+      args+=("$arg")
+      if (( i + 1 < ${#argv[@]} )); then
+        (( i += 1 ))
+        [[ "${argv[$i]}" == "no" ]] && no_video_flag=1
+        args+=("${argv[$i]}")
+      fi
+      ;;
+    --no-ytdl|--ytdl=no|-ytdl=no)
+      no_ytdl_flag=1
+      ytdl_cache_skip=1
+      args+=("$arg")
+      ;;
+    --no-config|--config=no|-config=no|--ytdl-raw-options*|-ytdl-raw-options*)
+      ytdl_cache_skip=1
+      args+=("$arg")
+      ;;
+    --script-opts*ytdl_hook-ytdl_path*|-script-opts*ytdl_hook-ytdl_path*)
+      ytdl_cache_skip=1
+      args+=("$arg")
+      ;;
+    --script-opts|-script-opts|--script-opts-append|-script-opts-append|--script-opts-add|-script-opts-add)
+      args+=("$arg")
+      if (( i + 1 < ${#argv[@]} )); then
+        (( i += 1 ))
+        [[ "${argv[$i]}" == *ytdl_hook-ytdl_path* ]] && ytdl_cache_skip=1
+        args+=("${argv[$i]}")
+      fi
+      ;;
+    --lsfg-dry-run)
+      dry_run=1
+      ;;
+    *)
+      args+=("$arg")
+      ;;
+  esac
+  (( i += 1 ))
+done
+set -- "${args[@]}"
+[[ -n "$ytdl_format" ]] || ytdl_format='bestvideo*+bestaudio/bestvideo+bestaudio/best'
+ytdl_request=(--no-warnings -J --flat-playlist --sub-format ass/srt/best
+  --format "$ytdl_format" ${ytdl_raw[@]+"${ytdl_raw[@]}"})
+[[ " ${ytdl_raw[*]-} " =~ " --"(sub-lang|sub-langs|srt-lang)" " ]] || ytdl_request+=(--sub-langs all)
+ytdl_request+=(--write-srt)
+[[ " ${ytdl_raw[*]-} " == *" --yes-playlist "* ]] || ytdl_request+=(--no-playlist)
+
+# A machine without a battery counts as plugged in.
+is_ac_online() {
+  local battery=0
+  local supply power_supply_dir="${MPV_LSFG_POWER_SUPPLY_DIR:-/sys/class/power_supply}"
+  for supply in "$power_supply_dir"/*; do
+    [[ -r "$supply/type" ]] || continue
+    case "$(<"$supply/type")" in
+      Battery) battery=1 ;;
+      Mains|USB)
+        [[ -r "$supply/online" && "$(<"$supply/online")" == 1 ]] && return 0
+        ;;
+    esac
+  done
+  (( ! battery ))
+}
+
+media_target() {
+  local arg after_double=0 skip_next=0
+  for arg in "$@"; do
+    if (( skip_next )); then
+      skip_next=0
+      continue
+    fi
+    if (( after_double )); then
+      printf '%s\n' "$arg"
+      return 0
+    fi
+    if [[ "$arg" == "--" ]]; then
+      after_double=1
+      continue
+    fi
+    case "$arg" in
+      -*=*)
+        continue
+        ;;
+      --start|-start|--end|-end|--length|-length|\
+      --ab-loop-a|-ab-loop-a|--ab-loop-b|-ab-loop-b|\
+      --sub-file|-sub-file|--sub-files|-sub-files|--audio-file|-audio-file|\
+      --profile|-profile|--hwdec|-hwdec|--vo|-vo|--ao|-ao|\
+      --volume|-volume|--title|-title|--playlist|-playlist|\
+      --ytdl-format|-ytdl-format|--vid|-vid|--video|-video|\
+      --sid|-sid|--aid|-aid|--alang|-alang|--slang|-slang|\
+      --log-file|-log-file|--geometry|-geometry|\
+      --screen|-screen|--fs-screen|-fs-screen|\
+      --glsl-shader|-glsl-shader|--glsl-shaders|-glsl-shaders|--glsl-shader-opts|-glsl-shader-opts|\
+      --script|-script|--scripts|-scripts|--script-opts|-script-opts|\
+      --vf|-vf|--af|-af|--lavfi-complex|-lavfi-complex|--speed|-speed|\
+      --frames|-frames|\
+      --gpu-context|-gpu-context|--gpu-api|-gpu-api|--scale|-scale|--cscale|-cscale|--dscale|-dscale|\
+      --audio-device|-audio-device|--input-ipc-server|-input-ipc-server|--input-conf|-input-conf|\
+      --include|-include|--msg-level|-msg-level|\
+      --ytdl-raw-options|-ytdl-raw-options|--http-header-fields|-http-header-fields|\
+      --demuxer-lavf-o|-demuxer-lavf-o|--stream-lavf-o|-stream-lavf-o|\
+      -*-append|-*-add|-*-pre|-*-set|-*-del|-*-remove|-*-toggle)
+        skip_next=1
+        continue
+        ;;
+    esac
+    [[ "$arg" == -* ]] && continue
+    printf '%s\n' "$arg"
+    return 0
+  done
+  printf '\n'
+}
+
+file_uri_to_path() {
+  local uri="${1#file://}"
+  uri="${uri#localhost}"
+  printf '%b\n' "${uri//%/\\x}"
+}
+
+fps_to_number() {
+  awk -v value="$1" '
+    BEGIN {
+      if (value ~ /^[0-9]+([.][0-9]+)?$/) {
+        print value + 0
+      } else if (value ~ /^[0-9]+\/[0-9]+$/) {
+        split(value, parts, "/")
+        if (parts[2] > 0) print parts[1] / parts[2]
+      }
+    }
+  '
+}
+
+is_valid_fps() {
+  awk -v fps="${1:-0}" 'BEGIN { exit !(fps >= 1 && fps <= 240) }'
+}
+
+# Frame rate of the video stream with the highest bitrate, which is the one mpv
+# plays with hls-bitrate=max. $2 is a User-Agent and $3 a Referer.
+# Returns 2 for audio only and 1 when the rate is unknown.
+detect_ffprobe_fps() {
+  local target="$1" ua="${2:-}" referer="${3:-}"
+  command -v ffprobe >/dev/null 2>&1 || return 1
+  local -a extra_opts=()
+  if [[ -n "$ua" && "$ua" != "NA" ]]; then
+    ua="${ua//$'\r'/}"; ua="${ua//$'\n'/}"
+    extra_opts+=(-user_agent "$ua")
+  fi
+  if [[ -n "$referer" && "$referer" != "NA" ]]; then
+    referer="${referer//$'\r'/}"; referer="${referer//$'\n'/}"
+    extra_opts+=(-headers "Referer: ${referer}"$'\r\n')
+  fi
+  local out="" fprc=0
+  out="$(timeout --kill-after=1 "${MPV_LSFG_FFPROBE_TIMEOUT:-15}" \
+    ffprobe -v error "${extra_opts[@]}" \
+    -show_entries stream=codec_type,avg_frame_rate,r_frame_rate:stream_tags=variant_bitrate \
+    -of default=noprint_wrappers=1 -i "$target" 2>/dev/null)" || fprc=$?
+  if (( fprc == 124 || fprc == 137 )) && [[ -z "$out" ]]; then
+    return 124
+  fi
+  [[ -n "$out" ]] || return 1
+  local parsed status=0
+  parsed="$(awk '
+    function to_num(v, p) {
+      if (v ~ /^[0-9]+([.][0-9]+)?$/) return v + 0
+      if (v ~ /^[0-9]+\/[0-9]+$/) { split(v, p, "/"); if (p[2] > 0) return p[1] / p[2] }
+      return -1
+    }
+    function flush_stream(    f) {
+      if (ctype == "audio") has_audio = 1
+      if (ctype == "video") {
+        has_video = 1
+        f = to_num(avg)
+        if (!(f >= 1 && f <= 240)) f = to_num(nom)
+        if (f >= 1 && f <= 240) {
+          if (!have_best || br > best_br) {
+            best_fps = f; best_br = br; have_best = 1
+          }
+        }
+      }
+      ctype = ""; avg = ""; nom = ""; br = -1
+    }
+    BEGIN { ctype = ""; avg = ""; nom = ""; br = -1; have_best = 0; has_video = 0; has_audio = 0 }
+    /^codec_type=/ { flush_stream(); ctype = substr($0, 12); next }
+    /^avg_frame_rate=/ { avg = substr($0, 16); next }
+    /^r_frame_rate=/ { nom = substr($0, 14); next }
+    /^TAG:variant_bitrate=/ { br = substr($0, 21) + 0; next }
+    END {
+      flush_stream()
+      if (have_best) { print best_fps; exit 0 }
+      if (!has_video && has_audio) exit 2
+      exit 1
+    }
+  ' <<<"$out")" || status=$?
+  if (( status == 0 )) && [[ -n "$parsed" ]]; then
+    printf '%s\n' "$parsed"
+    return 0
+  fi
+  return "$status"
+}
+
+# An HLS master playlist often states each variant's frame rate, so read it before
+# paying for ffprobe. If it does not, probe only the variant mpv will play.
+detect_hls_fps() {
+  local url="$1" ua="${2:-}" referer="${3:-}" eff_url="$1"
+  if command -v curl >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
+    local -a curl_opts=(-fsSL --max-time 5 --max-filesize 2097152)
+    if [[ -n "$ua" && "$ua" != "NA" ]]; then
+      ua="${ua//$'\r'/}"; ua="${ua//$'\n'/}"
+      curl_opts+=(-A "$ua")
+    fi
+    if [[ -n "$referer" && "$referer" != "NA" ]]; then
+      referer="${referer//$'\r'/}"; referer="${referer//$'\n'/}"
+      curl_opts+=(-e "$referer")
+    fi
+    local raw="" body="" marker="__MPV_LSFG_EFF_URL__="
+    raw="$(curl "${curl_opts[@]}" -w $'\n'"${marker}"'%{url_effective}' -- "$url" 2>/dev/null)" || raw=""
+    if [[ "$raw" == *"$marker"* ]]; then
+      eff_url="${raw##*"$marker"}"
+      body="${raw%"$marker"*}"
+      [[ "$eff_url" =~ ^https?:// ]] || eff_url="$url"
+    else
+      body="$raw"
+    fi
+    if [[ "$body" == *"#EXT-X-STREAM-INF"* ]]; then
+      local kind="" val="" hls_py
+      hls_py='
+import re, sys
+from urllib.parse import urljoin
+
+base_url = sys.argv[1]
+lines = [l.strip() for l in sys.stdin.read().splitlines() if l.strip()]
+best_bw = -1
+best_fr = None
+best_uri = None
+i = 0
+while i < len(lines):
+    if lines[i].startswith("#EXT-X-STREAM-INF:"):
+        attrs = lines[i].split(":", 1)[1]
+        bw_m = re.search(r"(?:^|,)BANDWIDTH=(\d+)", attrs)
+        fr_m = re.search(r"(?:^|,)FRAME-RATE=([0-9]+(?:\.[0-9]+)?)", attrs)
+        bw = int(bw_m.group(1)) if bw_m else 0
+        j = i + 1
+        while j < len(lines) and lines[j].startswith("#"):
+            j += 1
+        uri = urljoin(base_url, lines[j]) if j < len(lines) else None
+        if uri and re.match(r"^https?://", uri, re.I) and bw > best_bw:
+            best_bw = bw
+            best_fr = fr_m.group(1) if fr_m else None
+            best_uri = uri
+        i = j + 1
+    else:
+        i += 1
+
+if best_fr is not None:
+    print(f"fps\t{best_fr}")
+elif best_uri:
+    print(f"url\t{best_uri}")
+'
+      IFS=$'\t' read -r kind val < <(python3 -I -c "$hls_py" "$eff_url" <<<"$body") || true
+      if [[ "$kind" == "fps" ]]; then
+        local fps
+        fps="$(fps_to_number "$val")"
+        if is_valid_fps "$fps"; then
+          printf '%s\n' "$fps"
+          return 0
+        fi
+      elif [[ "$kind" == "url" && -n "$val" ]]; then
+        local vrc=0
+        detect_ffprobe_fps "$val" "$ua" "$referer" && return 0 || vrc=$?
+        (( vrc == 2 )) && return 2
+        # The variant timed out, so the master would too.
+        (( vrc == 124 )) && return 1
+      fi
+    fi
+  fi
+  detect_ffprobe_fps "$eff_url" "$ua" "$referer"
+}
+
+probe_local_video() {
+  local target="$1" out rc=0 line index="" avg="" nominal="" fmt="" rate fps
+  probed_local_fps=""
+  command -v ffprobe >/dev/null 2>&1 || return 0
+  # format_name tells still images apart. -i keeps names starting with "-" safe.
+  out="$(timeout --kill-after=1 "${MPV_LSFG_FFPROBE_TIMEOUT:-15}" \
+    ffprobe -v error -select_streams V:0 \
+    -show_entries stream=index,avg_frame_rate,r_frame_rate:format=format_name \
+    -of default=noprint_wrappers=1 -i "$target" 2>/dev/null)" || rc=$?
+  if (( rc == 124 || rc == 137 )); then
+    return 0
+  fi
+  while IFS= read -r line; do
+    case "$line" in
+      index=*) index="${line#*=}" ;;
+      avg_frame_rate=*) avg="${line#*=}" ;;
+      r_frame_rate=*) nominal="${line#*=}" ;;
+      format_name=*) fmt="${line#*=}" ;;
+    esac
+  done <<<"$out"
+  [[ -n "$index" ]] || return 1
+  if [[ "$fmt" =~ (^|,)(image2|[^,]*_pipe)(,|$) ]]; then
+    return 1
+  fi
+  for rate in "$avg" "$nominal"; do
+    fps="$(fps_to_number "$rate")"
+    if is_valid_fps "$fps"; then
+      probed_local_fps="$fps"
+      break
+    fi
+  done
+  return 0
+}
+
+# A CDN file or playlist, as opposed to a site page yt-dlp must resolve.
+is_direct_media_url() {
+  local path="${1%%[?#]*}"
+  [[ "${path,,}" =~ ^https?://[^/]+/.+\.(m3u8|mp4|m4v|webm|mkv|mov|ts)$ ]]
+}
+
+is_hls_url() {
+  local path="${1%%[?#]*}"
+  [[ "${path,,}" =~ ^https?://[^/]+/.+\.m3u8$ ]]
+}
+
+# Returns 0 with fps on stdout, 2 for audio-only (no video stream), 1 on failure.
+detect_remote_fps() {
+  local target="$1" fps rc=0
+  target="${target#ytdl://}"
+  if is_hls_url "$target"; then
+    detect_hls_fps "$target"
+    return $?
+  fi
+  # Ask once, in the form mpv will ask, and save the answer for the shim.
+  _ytdl_probe_json_entry() {
+    local p_url="$1" p_idx="$2" tmp_json="" ytdlp_rc=0
+    local ytdlp_bin="$real_ytdlp"
+    [[ -x "$ytdlp_bin" ]] || ytdlp_bin="yt-dlp"
+    if [[ -n "$ytdl_cache_dir" && -d "$ytdl_cache_dir" && ! -L "$ytdl_cache_dir" ]]; then
+      tmp_json="$(mktemp -p "$ytdl_cache_dir" tmp.XXXXXX 2>/dev/null || true)"
+    fi
+    if [[ -z "$tmp_json" ]]; then
+      tmp_json="$(mktemp -p "${XDG_RUNTIME_DIR:-/tmp}" mpv-lsfg-probe.XXXXXX)"
+    fi
+    timeout "${MPV_LSFG_YTDLP_TIMEOUT:-20}" "$ytdlp_bin" \
+      "${ytdl_request[@]}" -- "$p_url" >"$tmp_json" 2>/dev/null || ytdlp_rc=$?
+    if (( ytdlp_rc != 0 )) || [[ ! -s "$tmp_json" ]]; then
+      rm -f -- "$tmp_json"
+      if (( ytdlp_rc == 124 || ytdlp_rc == 137 )); then
+        return 124
+      fi
+      return 1
+    fi
+    /usr/bin/python3 -I - "$tmp_json" "$p_url" "${ytdl_cache_dir:-}" "$p_idx" "$ytdl_cache_skip" "${ytdl_request[@]}" <<'YTDLP_PY'
+import json, os, sys
+
+tmp_json, probe_url, cache_dir, idx, cache_skip = sys.argv[1:6]
+request = sys.argv[6:]
+try:
+    with open(tmp_json, "rb") as fh:
+        data = json.loads(fh.read().decode("utf-8", errors="replace"))
+except Exception:
+    try:
+        os.unlink(tmp_json)
+    except OSError:
+        pass
+    raise SystemExit(1)
+
+if not isinstance(data, dict):
+    try:
+        os.unlink(tmp_json)
+    except OSError:
+        pass
+    raise SystemExit(1)
+
+if cache_dir and cache_skip == "0":
+    argv = [*request, "--", probe_url]
+    sorted_argv = b"".join(x + b"\x00" for x in sorted(a.encode("utf-8") for a in argv))
+    tmp_argv = os.path.join(cache_dir, f"tmp.argv.{os.getpid()}.{idx}")
+    final_argv = os.path.join(cache_dir, f"entry-{idx}.argv")
+    final_json = os.path.join(cache_dir, f"entry-{idx}.json")
+    try:
+        with open(tmp_argv, "wb") as af:
+            af.write(sorted_argv)
+        os.replace(tmp_json, final_json)
+        os.replace(tmp_argv, final_argv)
+    except OSError:
+        for p in (tmp_argv, tmp_json):
+            try:
+                os.unlink(p)
+            except OSError:
+                pass
+else:
+    try:
+        os.unlink(tmp_json)
+    except OSError:
+        pass
+
+def clean(val, default="NA"):
+    if val is None:
+        return default
+    return str(val).replace("\t", " ").replace("\r", "").replace("\n", "")
+
+if idx == "0" and data.get("_type") == "url" and data.get("fps") is None:
+    u = data.get("url") or ""
+    if not isinstance(u, str) or not u.startswith(("http://", "https://")) or u == probe_url:
+        u = ""
+    print("PLAYLIST_NEXT\t" + clean(u, ""))
+    raise SystemExit(0)
+
+if idx == "0" and data.get("_type") in ("playlist", "multi_video") and data.get("fps") is None:
+    entries = data.get("entries")
+    if isinstance(entries, list) and entries:
+        e0 = next((e for e in entries if isinstance(e, dict)), None)
+        if e0 is not None:
+            if e0.get("formats") or e0.get("requested_formats") or e0.get("fps") is not None:
+                data = e0
+            else:
+                u = e0.get("webpage_url") or e0.get("url") or ""
+                if isinstance(u, str) and not u.startswith(("http://", "https://")):
+                    ie = str(e0.get("ie_key") or "").lower()
+                    eid = e0.get("id") or u
+                    if ie == "youtube" and isinstance(eid, str) and eid:
+                        u = f"https://www.youtube.com/watch?v={eid}"
+                    else:
+                        u = ""
+                if not isinstance(u, str) or not u.startswith(("http://", "https://")) or u == probe_url:
+                    u = ""
+                print("PLAYLIST_NEXT\t" + clean(u, ""))
+                raise SystemExit(0)
+
+rf = data.get("requested_formats")
+v_obj = rf[0] if isinstance(rf, list) and rf and isinstance(rf[0], dict) else data
+raw_fps = data.get("fps")
+if raw_fps is None:
+    raw_fps = v_obj.get("fps")
+vcodec = v_obj.get("vcodec")
+if vcodec is None:
+    vcodec = data.get("vcodec")
+resolved_url = v_obj.get("url")
+if resolved_url is None:
+    resolved_url = data.get("url")
+hdrs = v_obj.get("http_headers")
+if not isinstance(hdrs, dict):
+    hdrs = data.get("http_headers")
+hdr_s = json.dumps(hdrs, separators=(",", ":")) if isinstance(hdrs, dict) else "null"
+print("\t".join((clean(raw_fps), clean(vcodec), clean(resolved_url), clean(hdr_s, "null"))))
+YTDLP_PY
+  }
+
+  # yt-dlp answers NA for direct media, so asking it only delays ffprobe.
+  if ! is_direct_media_url "$target" && command -v yt-dlp >/dev/null 2>&1; then
+    local meta=""
+    if (( ! no_ytdl_flag )); then
+      local need_print_fallback=1
+      if [[ -n "$ytdl_format" && "$ytdl_format" != "ytdl" ]] && command -v python3 >/dev/null 2>&1; then
+        need_print_fallback=0
+        local probe_rc=0
+        meta="$(_ytdl_probe_json_entry "$target" 0)" || probe_rc=$?
+        if (( probe_rc == 124 )); then
+          meta=""
+          need_print_fallback=1
+        elif (( probe_rc != 0 )); then
+          meta=""
+        elif [[ "$meta" == PLAYLIST_NEXT$'\t'* ]]; then
+          local next_url="${meta#PLAYLIST_NEXT$'\t'}"
+          meta=""
+          if [[ -n "$next_url" ]]; then
+            probe_rc=0
+            meta="$(_ytdl_probe_json_entry "$next_url" 1)" || probe_rc=$?
+            (( probe_rc == 0 )) || meta=""
+          fi
+          [[ -n "$meta" ]] || need_print_fallback=1
+        fi
+      fi
+      if (( need_print_fallback )); then
+        local fb_ytdlp="$real_ytdlp" fb_sort=() n
+        for (( n = 0; n < ${#ytdl_raw[@]}; n++ )); do
+          [[ "${ytdl_raw[n]}" == --format-sort ]] && fb_sort=(--format-sort "${ytdl_raw[n+1]}")
+        done
+        [[ -x "$fb_ytdlp" ]] || fb_ytdlp="yt-dlp"
+        meta="$(timeout "${MPV_LSFG_YTDLP_PRINT_TIMEOUT:-12}" "$fb_ytdlp" \
+          --no-warnings --no-playlist --playlist-items 1 \
+          --format "$ytdl_format" \
+          ${fb_sort[@]+"${fb_sort[@]}"} \
+          --print '%(fps)s	%(requested_formats.0.vcodec,vcodec)s	%(requested_formats.0.url,url)s	%(requested_formats.0.http_headers,http_headers)j' \
+          -- "$target" 2>/dev/null | head -n 1)" || true
+      fi
+    fi
+    if [[ -n "$meta" ]]; then
+      local raw_fps="" vcodec="" resolved_url="" hdr_json="" ua="" referer="" _rest="$meta"
+      # read would collapse empty fields, so split on tabs by hand.
+      if [[ "$_rest" == *$'\t'* ]]; then
+        raw_fps="${_rest%%$'\t'*}"; _rest="${_rest#*$'\t'}"
+        if [[ "$_rest" == *$'\t'* ]]; then
+          vcodec="${_rest%%$'\t'*}"; _rest="${_rest#*$'\t'}"
+          if [[ "$_rest" == *$'\t'* ]]; then
+            resolved_url="${_rest%%$'\t'*}"; _rest="${_rest#*$'\t'}"
+            hdr_json="${_rest%%$'\t'*}"
+          else
+            resolved_url="$_rest"
+          fi
+        else
+          vcodec="$_rest"
+        fi
+      else
+        raw_fps="$_rest"
+      fi
+      if [[ "$vcodec" == "none" ]]; then
+        return 2
+      fi
+      if [[ -n "$raw_fps" && "$raw_fps" != "NA" ]]; then
+        fps="$(fps_to_number "$raw_fps")"
+        if is_valid_fps "$fps"; then
+          printf '%s\n' "$fps"
+          return 0
+        fi
+      fi
+      # yt-dlp found the stream but not its frame rate: probe the stream itself,
+      # with the headers the site expects.
+      if [[ "$resolved_url" =~ ^https?:// ]]; then
+        if [[ -n "$hdr_json" && "$hdr_json" != "null" && "$hdr_json" != "NA" ]] && command -v python3 >/dev/null 2>&1; then
+          local hdr_py='
+import json, sys
+try:
+    d = json.loads(sys.stdin.read())
+    if not isinstance(d, dict):
+        d = {}
+except Exception:
+    d = {}
+ci = {str(k).lower(): str(v) for k, v in d.items() if v is not None}
+ua = ci.get("user-agent", "").replace("\r", "").replace("\n", "")
+ref = ci.get("referer", "").replace("\r", "").replace("\n", "")
+print(ua)
+print(ref)
+'
+          {
+            IFS= read -r ua || true
+            IFS= read -r referer || true
+          } < <(python3 -I -c "$hdr_py" <<<"$hdr_json")
+        fi
+        if is_hls_url "$resolved_url"; then
+          detect_hls_fps "$resolved_url" "$ua" "$referer"
+        else
+          detect_ffprobe_fps "$resolved_url" "$ua" "$referer"
+        fi
+        return $?
+      fi
+    fi
+  fi
+  detect_ffprobe_fps "$target" || rc=$?
+  return "$rc"
+}
+
+detect_fps() {
+  local target="$1" fps rc=0
+  if [[ -n "${MPV_LSFG_FPS:-}" ]]; then
+    fps="$(fps_to_number "$MPV_LSFG_FPS")"
+    [[ -n "$fps" ]] && { printf '%s\n' "$fps"; return 0; }
+  fi
+  if [[ "$target" == "$probed_local_target" ]]; then
+    if [[ -n "$probed_local_fps" ]]; then
+      printf '%s\n' "$probed_local_fps"
+      return 0
+    fi
+    if [[ -n "$default_fps" ]]; then
+      printf '%s\n' "$default_fps"
+      return 0
+    fi
+    return 1
+  fi
+  if fps="$(detect_remote_fps "$target")"; then
+    printf '%s\n' "$fps"
+    return 0
+  else
+    rc=$?
+  fi
+  if (( rc == 2 )); then
+    return 2
+  fi
+  if [[ -n "$default_fps" ]]; then
+    printf '%s\n' "$default_fps"
+    return 0
+  fi
+  return 1
+}
+
+profile_for_fps() {
+  local fps="$1"
+  awk -v fps="$fps" '
+    BEGIN {
+      # Narrow windows: each profile and refresh is an exact multiple of one
+      # source rate. Anything between them (12, 15, 20, 40, 48, 72 fps...)
+      # would be paced against the wrong refresh, so it plays plain.
+      if (fps >= 22.5 && fps < 24.5) {
+        print "lsvkmpv24 4 96"
+      } else if (fps >= 24.5 && fps < 26) {
+        print "lsvkmpv25 4 100"
+      } else if (fps >= 28.5 && fps < 31) {
+        print "lsvkmpv30 4 120"
+      } else if (fps >= 49 && fps < 51) {
+        print "lsvkmpv50 2 100"
+      } else if (fps >= 58.5 && fps < 61) {
+        print "lsvkmpv60 2 120"
+      } else {
+        print "off 1 144"
+      }
+    }
+  '
+}
+
+lsfg_requested="${MPV_LSFG:-auto}"
+case "$lsfg_requested" in
+  1|true|yes|on|auto|0|false|no|off) ;;
+  *)
+    echo "invalid MPV_LSFG value: $lsfg_requested" >&2
+    exit 2
+    ;;
+esac
+
+reap_stale_ytdl_caches
+target="$(media_target "$@")"
+if [[ -z "$target" ]]; then
+  plain_playback no-media "$@"
+fi
+if (( no_video_flag )); then
+  plain_playback no-video "$@"
+fi
+# Open direct media straight away; ytdl_hook still falls back to yt-dlp if the
+# open fails.
+if is_direct_media_url "$target"; then
+  set -- --script-opts-append=ytdl_hook-try_ytdl_first=no "$@"
+fi
+case "$target" in
+  av://*|v4l2://*|dvb://*|cdda://*|dvd://*|bd://*)
+    plain_playback device "$@"
+    ;;
+esac
+if [[ "$lsfg_requested" =~ ^(0|false|no|off)$ ]]; then
+  plain_playback off "$@"
+fi
+probe_target="$target"
+if [[ "$target" == file://* ]]; then
+  probe_target="$(file_uri_to_path "$target")"
+fi
+
+if [[ "$lsfg_requested" == "auto" && ! -r "$lsfg_config" ]]; then
+  plain_playback missing-config "$@"
+fi
+
+if [[ "$lsfg_requested" == "auto" && ! -e "$lsfg_layer" ]]; then
+  plain_playback missing-layer "$@"
+fi
+
+if [[ "$lsfg_requested" == "auto" && "${MPV_LSFG_ON_BATTERY:-0}" != "1" ]] && ! is_ac_online; then
+  plain_playback battery "$@"
+fi
+
+if [[ "$lsfg_requested" == "auto" ]] && ! dll_reason="$("${MPV_LSFG_DLL_CHECK:-$self_dir/lsfg-dll-check}" "$lsfg_config")"; then
+  plain_playback "$dll_reason" "$@"
+fi
+
+probed_local_target=""
+probed_local_fps=""
+# A folder has no frame rate of its own. Use the first video file's probe.
+if [[ -d "$probe_target" ]]; then
+  first_video=""
+  while IFS= read -r -d '' candidate; do
+    [[ "${candidate,,}" =~ \.(mkv|mp4|m4v|webm|mov|avi|ts)$ ]] || continue
+    if probe_local_video "$candidate"; then
+      first_video="$candidate"
+      break
+    fi
+  done < <(find -L "$probe_target" -maxdepth 1 -type f -print0 | sort -z)
+  [[ -n "$first_video" ]] || plain_playback directory "$@"
+  probe_target="$first_video"
+  probed_local_target="$probe_target"
+elif [[ -f "$probe_target" ]]; then
+  probe_local_video "$probe_target" || plain_playback no-video-stream "$@"
+  probed_local_target="$probe_target"
+fi
+
+if (( ! no_ytdl_flag && ! ytdl_cache_skip )) &&
+   [[ -z "${MPV_LSFG_FPS:-}" && "$probe_target" != "$probed_local_target" && -n "$ytdl_format" && "$ytdl_format" != "ytdl" ]] &&
+   ! is_direct_media_url "${probe_target#ytdl://}" &&
+   ! is_hls_url "${probe_target#ytdl://}"; then
+  ytdl_cache_dir="$(umask 077; mktemp -d -p "${XDG_RUNTIME_DIR:-/tmp}" "mpv-lsfg-ytdl.$$.XXXXXX" 2>/dev/null || true)"
+  if [[ -n "$ytdl_cache_dir" ]]; then
+    _own_start="$(proc_starttime "$$" 2>/dev/null || true)"
+    [[ -n "$_own_start" ]] && printf '%s %s\n' "$$" "$_own_start" >"$ytdl_cache_dir/owner"
+  fi
+fi
+
+fps_rc=0
+fps="$(detect_fps "$probe_target")" || fps_rc=$?
+if (( fps_rc == 2 )); then
+  plain_playback no-video-stream "$@"
+elif (( fps_rc != 0 )) || [[ -z "$fps" ]]; then
+  if [[ "$lsfg_requested" =~ ^(1|true|yes|on)$ ]]; then
+    fps="${default_fps:-30}"
+  else
+    plain_playback probe-failed "$@"
+  fi
+fi
+if [[ "$lsfg_requested" == "auto" && "${MPV_LSFG_ON_BATTERY:-0}" != "1" ]] && ! is_ac_online; then
+  plain_playback battery "$@"
+fi
+read -r profile multiplier refresh <<<"$(profile_for_fps "$fps")"
+
+if [[ "$profile" == "off" ]]; then
+  plain_playback profile-off "$@"
+fi
+
+profile="${MPV_LSFG_PROFILE:-$profile}"
+refresh="${MPV_LSFG_REFRESH:-$refresh}"
+
+if [[ "$dry_run" == "1" ]]; then
+  cleanup_ytdl_cache_dir "$ytdl_cache_dir"
+  printf 'target=%s\nfps=%s\nprofile=%s\nmultiplier=%s\nrefresh=%s\nmode=gamescope\n' "$target" "$fps" "$profile" "$multiplier" "$refresh"
+  exit 0
+fi
+
+if [[ "$nvidia_offload" == 1 ]]; then
+  export __NV_PRIME_RENDER_OFFLOAD=1
+  export __NV_PRIME_RENDER_OFFLOAD_PROVIDER=NVIDIA-G0
+  export __GLX_VENDOR_LIBRARY_NAME=nvidia
+  export __VK_LAYER_NV_optimus=NVIDIA_only
+  export DRI_PRIME=1
+  export NVD_BACKEND=direct
+  export LIBVA_DRIVER_NAME=nvidia
+  # A desktop that pins Vulkan or EGL to the other GPU would win over the lines above.
+  unset __EGL_VENDOR_LIBRARY_FILENAMES VK_DRIVER_FILES VK_ICD_FILENAMES
+fi
+
+export LSFGVK_CONFIG="$lsfg_config"
+export LSFGVK_PROFILE="$profile"
+# gamescope 3.17 crashed here with its WSI layer on. The Vulkan loader disables a
+# layer for any value, 0 included, so 0 has to mean unset.
+if [[ "${DISABLE_GAMESCOPE_WSI:-}" == "0" ]]; then
+  unset DISABLE_GAMESCOPE_WSI
+else
+  export DISABLE_GAMESCOPE_WSI="${DISABLE_GAMESCOPE_WSI:-1}"
+fi
+
+export MPV_LSFG_REFRESH="$refresh"  # for a wrapper that sets the display's rate
+
+use_cached_probe
+set -- "${ytdl_args[@]}" --script-opts-append=lsfg_guard-active=yes "$@"
+
+child_rc_file="$(mktemp -p "${XDG_RUNTIME_DIR:-/tmp}" mpv-lsfg-rc.XXXXXX)"
+stdout_log="${XDG_RUNTIME_DIR:-/tmp}/mpv-lsfg-stdout.$$"
+stderr_log="${XDG_RUNTIME_DIR:-/tmp}/mpv-lsfg-stderr.$$"
+trap 'rm -f -- "$stdout_log" "$stderr_log" "$child_rc_file"' EXIT
+# Runs mpv and writes down its exit code, which gamescope does not pass on when it
+# aborts at the end.
+# shellcheck disable=SC2016
+record_rc='
+  rc_file="$1"; shift
+  trap "kill -TERM \"\$cpid\" 2>/dev/null || true" TERM INT HUP
+  "$@" & cpid=$!
+  wait "$cpid"; rc=$?
+  while kill -0 "$cpid" 2>/dev/null; do wait "$cpid"; rc=$?; done
+  printf "%s\n" "$rc" >"$rc_file"
+  exit "$rc"'
+command=("${wrapper[@]}" gamescope
+  -W "$width" -H "$height" -w "$width" -h "$height" -r "$refresh"
+  -f --backend sdl --force-windows-fullscreen)
+[[ -z "$gpu" ]] || command+=(--prefer-vk-device "$gpu")
+command+=(-- env DISABLE_LSFGVK=1 sh -c "$record_rc" _ "$child_rc_file"
+  "$real_mpv" --display-fps-override="$refresh"
+  --vo=gpu-next --gpu-api=vulkan --gpu-context=x11vk "$@")
+set +e
+if [[ "${MPV_LSFG_LOG:-0}" == "1" ]]; then
+  "${command[@]}" <&0 &
+else
+  "${command[@]}" >"$stdout_log" 2>"$stderr_log" <&0 &
+fi
+player_pid=$!
+# A signal to this wrapper must end the player too. TERM goes to mpv itself:
+# taking gamescope down first leaves mpv to segfault on its lost display.
+term_player() {
+  local p q found=0
+  for p in $(pgrep -x mpv); do
+    q="$p"
+    while [[ "$q" =~ ^[0-9]+$ ]] && (( q > 1 )); do
+      if [[ "$q" == "$player_pid" ]]; then
+        kill -TERM "$p" 2>/dev/null && found=1
+        break
+      fi
+      q="$(ps -o ppid= -p "$q" 2>/dev/null | tr -d ' ')"
+    done
+  done
+  (( found )) || kill -TERM "$player_pid" 2>/dev/null || true
+}
+trap term_player INT TERM HUP
+while :; do
+  wait "$player_pid"
+  code=$?
+  kill -0 "$player_pid" 2>/dev/null || break
+done
+trap - INT TERM HUP
+set -e
+cleanup_ytdl_cache_dir "$ytdl_cache_dir"
+
+child_rc=""
+if [[ -r "$child_rc_file" ]]; then
+  IFS= read -r child_rc <"$child_rc_file" || child_rc=""
+fi
+# LSFG-on-Gamescope aborts Gamescope (SIGABRT / 134) during normal teardown
+# after mpv exits. Mask 134 -> 0 ONLY when inner mpv ran and exited cleanly
+# (0 = normal quit or end of file, 4 = quit by a signal);
+# propagate startup/mid-session aborts (no child_rc) and real mpv errors
+# (e.g. 2/3 load failure) with stderr intact.
+if [[ "$code" == "134" && ( "$child_rc" == "0" || "$child_rc" == "4" ) ]]; then
+  # mpv can log a load error and still exit 0. Do not lose that line.
+  grep -hs 'Errors when loading file' "$stdout_log" "$stderr_log" >&2 || :
+  exit 0
+fi
+if [[ "$code" == "134" && "$child_rc" =~ ^[0-9]+$ ]]; then
+  code="$child_rc"
+fi
+if [[ "${MPV_LSFG_LOG:-0}" != "1" ]]; then
+  if [[ -s "$stdout_log" ]]; then
+    cat "$stdout_log"
+  fi
+  if [[ -s "$stderr_log" ]]; then
+    cat "$stderr_log" >&2
+  fi
+fi
+exit "$code"

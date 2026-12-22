@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# Stands in for yt-dlp once. mpv-lsfg already asked yt-dlp about this URL, so if
+# mpv asks exactly the same thing within five minutes, replay the saved answer and
+# delete it. Anything else goes to the real yt-dlp.
+set -euo pipefail
+
+real_ytdlp="${MPV_LSFG_REAL_YTDLP:-/usr/bin/yt-dlp}"
+cache_dir="${MPV_LSFG_YTDL_CACHE_DIR:-}"
+max_age="${MPV_LSFG_YTDL_CACHE_MAX_AGE:-300}"
+[[ "$max_age" =~ ^[0-9]+$ ]] || max_age=300
+
+if [[ -n "$cache_dir" && -d "$cache_dir" && ! -L "$cache_dir" && -O "$cache_dir" ]]; then
+  base="${cache_dir##*/}"
+  if [[ "$base" =~ ^mpv-lsfg-ytdl\.[0-9]+\.[A-Za-z0-9]+$ ]]; then
+    shopt -s nullglob
+    argv_files=("$cache_dir"/entry-*.argv)
+    if (( ${#argv_files[@]} > 0 )); then
+      req_argv="$(mktemp -p "$cache_dir" req.XXXXXX 2>/dev/null || true)"
+      if [[ -n "$req_argv" ]]; then
+        cleanup_req() { rm -f -- "$req_argv" 2>/dev/null || true; }
+        trap cleanup_req EXIT
+        if { printf '%s\0' "$@" | LC_ALL=C sort -z >"$req_argv"; } 2>/dev/null; then
+          now="${EPOCHSECONDS:-$(date +%s 2>/dev/null || echo 0)}"
+          for argv_file in "${argv_files[@]}"; do
+            [[ -f "$argv_file" && ! -L "$argv_file" && -O "$argv_file" ]] || continue
+            if cmp -s -- "$req_argv" "$argv_file" 2>/dev/null; then
+              json_file="${argv_file%.argv}.json"
+              if [[ -f "$json_file" && ! -L "$json_file" && -O "$json_file" ]]; then
+                mtime="$(stat -c %Y -- "$json_file" 2>/dev/null || echo 0)"
+                if [[ "$now" =~ ^[0-9]+$ && "$mtime" =~ ^[0-9]+$ ]] &&
+                   (( now >= mtime && now - mtime <= max_age )); then
+                  used_file="$cache_dir/used.$$.$RANDOM.json"
+                  if mv -- "$json_file" "$used_file" 2>/dev/null; then
+                    rm -f -- "$argv_file" "$req_argv" 2>/dev/null || true
+                    trap - EXIT
+                    rc=0
+                    cat -- "$used_file" || rc=$?
+                    rm -f -- "$used_file" 2>/dev/null || true
+                    remaining=("$cache_dir"/entry-*.json)
+                    if (( ${#remaining[@]} == 0 )); then
+                      rm -f -- "$cache_dir/owner" 2>/dev/null || true
+                      rmdir -- "$cache_dir" 2>/dev/null || true
+                    fi
+                    exit "$rc"
+                  fi
+                else
+                  rm -f -- "$argv_file" "$json_file" 2>/dev/null || true
+                fi
+              fi
+              break
+            fi
+          done
+        fi
+        rm -f -- "$req_argv" 2>/dev/null || true
+        trap - EXIT
+      fi
+    fi
+  fi
+fi
+
+exec "$real_ytdlp" "$@"
